@@ -9,22 +9,50 @@ import os
 # instead of seconds (measured: 15s with this set, >5min without).
 os.environ.setdefault("OTEL_SDK_DISABLED", "true")
 
+import threading  # noqa: E402
+from collections.abc import AsyncIterator, Iterator  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Any, cast  # noqa: E402
 
 import pytest  # noqa: E402
 
-from orchestrator.db import Database  # noqa: E402
+from orchestrator.db import CONNECTION_THREAD_PREFIX, Database  # noqa: E402
 from orchestrator.service import Orchestrator  # noqa: E402
 from tests.fakes import FakeBroker, FakeGitHub, FakeProxmox  # noqa: E402
 from tests.helpers import settings as make_settings  # noqa: E402
 
 
+def database_threads() -> set[threading.Thread]:
+    """Live worker threads owned by a `Database` connection."""
+    return {
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith(CONNECTION_THREAD_PREFIX) and thread.is_alive()
+    }
+
+
+@pytest.fixture(autouse=True)
+def no_orphan_database_threads() -> Iterator[None]:
+    """Every Database a test opens must be closed by the time it finishes.
+
+    Autouse fixtures in conftest are set up first and torn down last, so this
+    runs after every other fixture's teardown (including `db`'s close). A
+    thread still alive here is exactly what used to report into a closed event
+    loop. Only threads started during this test count, so one leak fails one
+    test instead of cascading.
+    """
+    before = database_threads()
+    yield
+    leaked = database_threads() - before
+    assert not leaked, f"database connection(s) left open: {sorted(t.name for t in leaked)}"
+
+
 @pytest.fixture
-async def db(tmp_path: Path) -> Database:
+async def db(tmp_path: Path) -> AsyncIterator[Database]:
     database = Database(str(tmp_path / "state.db"))
     await database.initialize()
-    return database
+    yield database
+    await database.close()
 
 
 @pytest.fixture

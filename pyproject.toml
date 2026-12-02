@@ -86,6 +86,13 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# An exception raised in a thread, or swallowed by __del__/a finalizer, is a
+# lifecycle bug (e.g. a worker reporting into a closed event loop), never noise.
+# Fail the test instead of printing a warning that scrolls past.
+filterwarnings = [
+    "error::pytest.PytestUnhandledThreadExceptionWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 
 [tool.coverage.run]
 source = ["orchestrator"]
