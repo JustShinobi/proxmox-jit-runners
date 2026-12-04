@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -27,9 +28,21 @@ import pytest
 from fastapi.testclient import TestClient
 
 from orchestrator.app import create_app
+from orchestrator.db import Database
 from orchestrator.service import Orchestrator
 from tests.fakes import FakeBroker, FakeGitHub, FakeProxmox
 from tests.helpers import settings
+
+# Databases opened by the app builders below. These tests drive the app
+# without its lifespan (see _build_client), so nothing else closes them.
+_OPEN_DATABASES: list[Database] = []
+
+
+@pytest.fixture(autouse=True)
+def close_app_databases() -> Iterator[None]:
+    yield
+    while _OPEN_DATABASES:
+        asyncio.run(_OPEN_DATABASES.pop().close())
 
 
 def _build_client(
@@ -42,6 +55,7 @@ def _build_client(
     cfg = replace(base, github=replace(base.github, webhook_secret_file=str(secret_path)))
     app = create_app(cfg)
     orchestrator: Orchestrator = app.state.orchestrator
+    _OPEN_DATABASES.append(orchestrator.db)
     asyncio.run(orchestrator.db.initialize())
     # create_app() wires real GitHub/Proxmox/broker clients; swap in the same
     # fakes used elsewhere so admin routes never touch a real network.
@@ -316,6 +330,7 @@ def _setup_client(tmp_dir: str) -> tuple[TestClient, Any]:
     cfg = replace(base, github=replace(base.github, webhook_secret_file=str(secret_path)))
     app = create_app(cfg)
     orchestrator: Orchestrator = app.state.orchestrator
+    _OPEN_DATABASES.append(orchestrator.db)
     asyncio.run(orchestrator.db.initialize())
     orchestrator.github = cast(Any, FakeGitHub())
     orchestrator.proxmox = cast(Any, FakeProxmox())

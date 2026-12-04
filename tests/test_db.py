@@ -51,15 +51,15 @@ async def test_legacy_database_catches_up_missing_columns(tmp_path: Path) -> Non
         )
         await conn.commit()
 
-    legacy_db = Database(path)
-    await legacy_db.initialize()
+    async with Database(path) as legacy_db:
+        await legacy_db.initialize()
 
-    row = await legacy_db._fetchone("SELECT version FROM schema_version")
-    assert row is not None
-    assert row["version"] == len(MIGRATIONS)
-    columns = {c["name"] for c in await legacy_db._fetchall("PRAGMA table_info(instances)")}
-    assert "use_count" in columns
-    assert "delete_attempts" in columns
+        row = await legacy_db._fetchone("SELECT version FROM schema_version")
+        assert row is not None
+        assert row["version"] == len(MIGRATIONS)
+        columns = {c["name"] for c in await legacy_db._fetchall("PRAGMA table_info(instances)")}
+        assert "use_count" in columns
+        assert "delete_attempts" in columns
 
 
 async def test_delivery_is_idempotent(db: Database) -> None:

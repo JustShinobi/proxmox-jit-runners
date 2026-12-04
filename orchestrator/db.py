@@ -1,15 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from types import TracebackType
+from typing import Any, Self, cast
 
 import aiosqlite
 
 from .models import InstanceListItem, JobListItem
+
+LOGGER = logging.getLogger(__name__)
+
+# Name prefix of the worker thread behind a Database's connection, so a thread
+# that outlives its Database is attributable (the test suite asserts none do).
+CONNECTION_THREAD_PREFIX = "aiosqlite-db"
+
+# How long close() waits for the worker thread to exit. It reads the stop
+# sentinel queued right behind the close itself, so in practice this is
+# microseconds; the bound only guards against a wedged host.
+_THREAD_JOIN_TIMEOUT_SECONDS = 5.0
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -68,9 +83,8 @@ CREATE INDEX IF NOT EXISTS instances_status_idx ON instances(status, mode);
 
 
 async def _instance_columns(db: aiosqlite.Connection) -> set[str]:
-    return {
-        str(row[1]) for row in await (await db.execute("PRAGMA table_info(instances)")).fetchall()
-    }
+    async with db.execute("PRAGMA table_info(instances)") as cursor:
+        return {str(row[1]) for row in await cursor.fetchall()}
 
 
 async def _migration_001_instances_error(db: aiosqlite.Connection) -> None:
@@ -143,7 +157,8 @@ async def _migration_006_instances_ct_missing_since(db: aiosqlite.Connection) ->
 
 
 async def _job_columns(db: aiosqlite.Connection) -> set[str]:
-    return {str(row[1]) for row in await (await db.execute("PRAGMA table_info(jobs)")).fetchall()}
+    async with db.execute("PRAGMA table_info(jobs)") as cursor:
+        return {str(row[1]) for row in await cursor.fetchall()}
 
 
 async def _migration_007_job_phase_timestamps(db: aiosqlite.Connection) -> None:
@@ -208,26 +223,187 @@ def _job_phases(row: dict[str, Any], *, now: int) -> dict[str, int]:
 
 
 class Database:
+    """SQLite state store over one long-lived, serialized aiosqlite connection.
+
+    Lifecycle contract:
+
+    * The connection (and the aiosqlite worker thread behind it) is opened
+      lazily on first use and reused by every call.
+    * `connect()` grants exclusive use of it for one unit of work. Units are
+      serialized by an asyncio lock, so a `BEGIN IMMEDIATE ... COMMIT` block can
+      never interleave with another caller's statements. A unit that raises —
+      including being cancelled mid-statement — is rolled back before the next
+      unit runs; one that returns with a transaction still open is rolled back
+      too, matching what closing a per-call connection used to do.
+    * `close()` must be awaited before the event loop shuts down. It waits for
+      the unit in progress, lets the worker drain every statement queued before
+      it (including ones whose caller was cancelled), closes the connection and
+      joins the thread. Once it returns, nothing can post into the loop on this
+      Database's behalf, which is what makes teardown deterministic.
+
+    The previous connection-per-call model could not offer that last point: a
+    task cancelled inside a query left a worker thread that later reported into
+    an already-closed loop (`RuntimeError: Event loop is closed`).
+
+    `close()` is idempotent, and the Database stays usable afterwards (the next
+    call reopens), so an owner may close it on shutdown without coordinating
+    with every holder of a reference. Use it from one event loop at a time.
+    """
+
     def __init__(self, path: str):
         self.path = path
+        self._conn: aiosqlite.Connection | None = None
+        self._opening: asyncio.Task[aiosqlite.Connection] | None = None
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    def _serializer(self) -> asyncio.Lock:
+        """The lock that serializes units of work, bound to the running loop.
+
+        asyncio primitives belong to one loop. Production runs exactly one; the
+        sync test client runs each request on a fresh loop, one after another,
+        so a lock is (re)created whenever the running loop changes rather than
+        failing with "bound to a different event loop".
+        """
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is None or self._lock_loop() is not loop:
+            if self._lock is not None and self._lock.locked():
+                # Rebinding now would silently let two loops interleave
+                # transactions on the one connection.
+                raise RuntimeError("Database is in use from another event loop")
+            self._lock = asyncio.Lock()
+            self._lock_loop = weakref.ref(loop)
+        return self._lock
+
+    async def _open(self) -> aiosqlite.Connection:
+        conn = aiosqlite.connect(self.path)
+        conn.name = f"{CONNECTION_THREAD_PREFIX}:{Path(self.path).name}"
+        # close() joins this thread, so correctness never depends on daemon
+        # status; it only stops a forgotten close() from hanging interpreter
+        # exit now that the thread lives as long as the Database.
+        conn.daemon = True
+        await conn
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA busy_timeout=5000")
+            await conn.execute("PRAGMA foreign_keys=ON")
+            await conn.execute("PRAGMA journal_mode=WAL")
+        except BaseException:
+            await conn.close()
+            conn.join(_THREAD_JOIN_TIMEOUT_SECONDS)
+            raise
+        return conn
+
+    async def _install(self) -> aiosqlite.Connection:
+        try:
+            self._conn = await self._open()
+            return self._conn
+        finally:
+            self._opening = None
+
+    async def _connection(self) -> aiosqlite.Connection:
+        """The shared connection, opening it if needed. Caller holds the lock.
+
+        The open runs as its own task behind a shield: a caller cancelled while
+        waiting must not abandon a half-open connection whose worker thread
+        would then outlive close(). The task installs the connection on its
+        own, and close() collects it if it is still in flight.
+        """
+        if self._conn is not None:
+            return self._conn
+        if self._opening is None:
+            self._opening = asyncio.ensure_future(self._install())
+        return await asyncio.shield(self._opening)
 
     @asynccontextmanager
     async def connect(self) -> AsyncIterator[aiosqlite.Connection]:
-        db = await aiosqlite.connect(self.path)
-        db.row_factory = aiosqlite.Row
-        await db.execute("PRAGMA busy_timeout=5000")
-        await db.execute("PRAGMA foreign_keys=ON")
+        """Exclusive use of the shared connection for one unit of work.
+
+        Commit explicitly; anything left uncommitted on exit is rolled back.
+        Never call another Database method from inside the block: the lock is
+        not reentrant.
+        """
+        async with self._serializer():
+            conn = await self._connection()
+            try:
+                yield conn
+            except BaseException:
+                # A cancel can land mid-statement: the statement still finishes
+                # on the worker thread, and this rollback is queued behind it
+                # (the worker is FIFO), so the next unit never inherits half a
+                # transaction. Shielded so a second cancel cannot drop it; even
+                # then it stays queued ahead of anything the next unit sends.
+                try:
+                    await asyncio.shield(conn.rollback())
+                except Exception:
+                    # The connection may still hold half a transaction that the
+                    # next unit's commit would persist. Never reuse it.
+                    LOGGER.exception("rollback failed; discarding the database connection")
+                    await self._discard(conn)
+                raise
+            if conn.in_transaction:
+                try:
+                    await conn.rollback()
+                except Exception:
+                    await self._discard(conn)
+                    raise
+
+    async def _discard(self, conn: aiosqlite.Connection) -> None:
+        """Drop a connection that can no longer be trusted. Caller holds the lock."""
+        if self._conn is conn:
+            self._conn = None
+        closing = asyncio.ensure_future(conn.close())
         try:
-            yield db
+            await asyncio.shield(closing)
+        except Exception:
+            LOGGER.debug("closing a discarded connection failed", exc_info=True)
         finally:
-            await db.close()
+            if closing.done():
+                conn.join(_THREAD_JOIN_TIMEOUT_SECONDS)
+
+    async def close(self) -> None:
+        """Drain and close the shared connection, then join its worker thread."""
+        async with self._serializer():
+            opening = self._opening
+            if opening is not None:
+                # An open whose caller was cancelled: let it land so its thread
+                # is closed below instead of leaking.
+                try:
+                    await asyncio.shield(opening)
+                except Exception:
+                    LOGGER.debug("discarding a connection that failed to open", exc_info=True)
+            conn, self._conn = self._conn, None
+            if conn is None:
+                return
+            closing = asyncio.ensure_future(conn.close())
+            try:
+                await asyncio.shield(closing)
+            finally:
+                # Join only once the close has completed: until then the worker
+                # may still be finishing queued statements.
+                if closing.done():
+                    conn.join(_THREAD_JOIN_TIMEOUT_SECONDS)
+                    if conn.is_alive():
+                        LOGGER.warning("database worker thread did not exit after close")
 
     async def initialize(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         async with self.connect() as db:
             await db.executescript(SCHEMA)
             await db.commit()
-            row = await (await db.execute("SELECT version FROM schema_version")).fetchone()
+            async with db.execute("SELECT version FROM schema_version") as cursor:
+                row = await cursor.fetchone()
             current_version = int(row[0]) if row else 0
             for index, migration in enumerate(MIGRATIONS, start=1):
                 if index <= current_version:
@@ -277,11 +453,10 @@ class Database:
     async def claim_next_job(self) -> dict[str, Any] | None:
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            row = await (
-                await db.execute(
-                    "SELECT * FROM jobs WHERE status='queued' ORDER BY created_at, job_id LIMIT 1"
-                )
-            ).fetchone()
+            async with db.execute(
+                "SELECT * FROM jobs WHERE status='queued' ORDER BY created_at, job_id LIMIT 1"
+            ) as cursor:
+                row = await cursor.fetchone()
             if row is None:
                 await db.rollback()
                 return None
@@ -488,9 +663,10 @@ class Database:
             if cursor.rowcount != 1:
                 await db.commit()
                 return 0
-            row = await (
-                await db.execute("SELECT delete_attempts FROM instances WHERE id=?", (instance_id,))
-            ).fetchone()
+            async with db.execute(
+                "SELECT delete_attempts FROM instances WHERE id=?", (instance_id,)
+            ) as select:
+                row = await select.fetchone()
             await db.commit()
             return int(row[0]) if row else 0
 
@@ -603,13 +779,12 @@ class Database:
     ) -> dict[str, Any] | None:
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            row = await (
-                await db.execute(
-                    """SELECT * FROM instances
-                       WHERE mode='pool' AND status='ready'
-                       ORDER BY created_at LIMIT 1"""
-                )
-            ).fetchone()
+            async with db.execute(
+                """SELECT * FROM instances
+                   WHERE mode='pool' AND status='ready'
+                   ORDER BY created_at LIMIT 1"""
+            ) as cursor:
+                row = await cursor.fetchone()
             if row is None:
                 await db.rollback()
                 return None
@@ -637,14 +812,13 @@ class Database:
     async def claim_ready_warm(self, repository: str, job_id: int) -> dict[str, Any] | None:
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            row = await (
-                await db.execute(
-                    """SELECT * FROM instances
-                       WHERE mode='warm' AND LOWER(repository)=LOWER(?) AND status='ready'
-                       ORDER BY created_at LIMIT 1""",
-                    (repository,),
-                )
-            ).fetchone()
+            async with db.execute(
+                """SELECT * FROM instances
+                   WHERE mode='warm' AND LOWER(repository)=LOWER(?) AND status='ready'
+                   ORDER BY created_at LIMIT 1""",
+                (repository,),
+            ) as cursor:
+                row = await cursor.fetchone()
             if row is None:
                 await db.rollback()
                 return None
@@ -976,12 +1150,11 @@ class Database:
         """
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            busy = await (
-                await db.execute(
-                    """SELECT vmid, mode, status FROM instances
-                       WHERE status != 'ready' AND mode IN ('pool', 'warm')"""
-                )
-            ).fetchall()
+            async with db.execute(
+                """SELECT vmid, mode, status FROM instances
+                   WHERE status != 'ready' AND mode IN ('pool', 'warm')"""
+            ) as cursor:
+                busy = await cursor.fetchall()
             if busy:
                 await db.rollback()
                 details = [
@@ -1006,11 +1179,11 @@ class Database:
             await db.commit()
 
     async def _fetchone(self, sql: str, parameters: tuple[Any, ...] = ()) -> dict[str, Any] | None:
-        async with self.connect() as db:
-            row = await (await db.execute(sql, parameters)).fetchone()
+        async with self.connect() as db, db.execute(sql, parameters) as cursor:
+            row = await cursor.fetchone()
             return dict(row) if row else None
 
     async def _fetchall(self, sql: str, parameters: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        async with self.connect() as db:
-            rows = await (await db.execute(sql, parameters)).fetchall()
+        async with self.connect() as db, db.execute(sql, parameters) as cursor:
+            rows = await cursor.fetchall()
             return [dict(row) for row in rows]

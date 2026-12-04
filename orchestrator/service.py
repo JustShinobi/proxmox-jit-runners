@@ -324,44 +324,42 @@ class Orchestrator:
     async def stop(self, *, drain_seconds: float = 5.0) -> None:
         """Shut down, giving in-flight work a chance to finish first.
 
-        Cancelling immediately used to abandon detached tasks (warm recycles,
-        replenishment) part-way through a database call, leaving an aiosqlite
-        worker thread to report into an event loop that had already closed. In
-        production that is only noise on the way out, but it also means a
-        teardown interrupted at exactly the wrong moment leaves a row stranded
-        in `deleting` for reconcile to recover later.
+        Cancelling immediately would abandon detached tasks (warm recycles,
+        replenishment) part-way through, and a teardown interrupted at exactly
+        the wrong moment leaves a row stranded in `deleting` for reconcile to
+        recover later.
 
         So: signal, let the loops notice and background work settle, and only
-        then cancel whatever is genuinely stuck.
+        then cancel whatever is genuinely stuck. The database is closed last:
+        `Database.close()` drains every statement a cancelled task left queued
+        on its worker thread and joins that thread, so nothing can report into
+        the event loop after this returns.
         """
         self._stop.set()
+        try:
+            # The long-lived loops watch `_stop` and exit on their own; the
+            # detached tasks are short. Wait briefly rather than interrupting them.
+            pending = [t for t in (*self._tasks, *self._background_tasks) if not t.done()]
+            if pending and drain_seconds > 0:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True), timeout=drain_seconds
+                    )
 
-        # The long-lived loops watch `_stop` and exit on their own; the detached
-        # tasks are short. Wait briefly rather than interrupting them.
-        pending = [t for t in (*self._tasks, *self._background_tasks) if not t.done()]
-        if pending and drain_seconds > 0:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    asyncio.gather(*pending, return_exceptions=True), timeout=drain_seconds
-                )
+            stuck = [t for t in (*self._tasks, *self._background_tasks) if not t.done()]
+            for task in stuck:
+                task.cancel()
+            if stuck:
+                LOGGER.warning("cancelled %d task(s) still running at shutdown", len(stuck))
+                await asyncio.gather(*stuck, return_exceptions=True)
 
-        stuck = [t for t in (*self._tasks, *self._background_tasks) if not t.done()]
-        for task in stuck:
-            task.cancel()
-        if stuck:
-            LOGGER.warning("cancelled %d task(s) still running at shutdown", len(stuck))
-            await asyncio.gather(*stuck, return_exceptions=True)
-            # A cancelled task may have been inside an aiosqlite call. That
-            # query still completes on a worker thread, which then posts the
-            # result back with call_soon_threadsafe. Yield so the post lands
-            # while the loop is still open instead of raising into a closed one.
-            for _ in range(3):
-                await asyncio.sleep(0)
-
-        if self.github is not None:
-            await self.github.aclose()
-        if self.proxmox is not None:
-            await self.proxmox.aclose()
+            if self.github is not None:
+                await self.github.aclose()
+            if self.proxmox is not None:
+                await self.proxmox.aclose()
+        finally:
+            # Whatever failed above, the database worker must not outlive us.
+            await self.db.close()
 
     async def webhook(
         self, delivery_id: str, event: str, payload: dict[str, Any]

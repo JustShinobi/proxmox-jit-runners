@@ -13,27 +13,29 @@ independent dependency probe loop; cached readiness; graceful shutdown; warm
 creation moved off the reconcile critical path; drift detection/repair; a token
 on the mutating API; and a full dashboard rewrite.
 
-## Known, low-priority
+## Done in the connection-lifecycle pass
 
-### Intermittent aiosqlite teardown warning in the test suite
+### ~~Intermittent aiosqlite teardown warning in the test suite~~ — fixed
 
-Roughly one run in three, some test emits
+Roughly one run in three, some test used to emit
 `PytestUnhandledThreadExceptionWarning: RuntimeError: Event loop is closed`
-from an `aiosqlite` worker thread. It is a teardown artifact, not a product
-fault: a task cancelled inside a database call still completes its query on a
-worker thread, which then posts the result back with `call_soon_threadsafe`
-after pytest-asyncio has closed the loop.
+from an `aiosqlite` worker thread: under the connection-per-call model, a task
+cancelled inside a database call left a worker thread that later posted its
+result into a loop pytest-asyncio had already closed.
 
-`Orchestrator.stop()` was reworked to drain before cancelling and to yield the
-loop afterwards, which reduced the frequency (it used to be about two runs in
-three) but cannot eliminate it: a cancel can always land mid-call, and the
-completion is posted from a thread we do not own. The production impact is nil
-— the process is exiting.
+Fixed on the data layer, as this entry used to recommend. `Database` now owns
+one long-lived connection (WAL, `busy_timeout=5000`, foreign keys on), with
+units of work serialized by an asyncio lock and rolled back if they raise or
+are cancelled. `Database.close()` drains every statement still queued on the
+worker (including ones whose caller was cancelled), closes the connection and
+joins the thread; `Orchestrator.stop()` awaits it last, replacing the old
+"yield the loop a few times and hope" workaround.
 
-If this ever needs to be zero (e.g. before adding `-W error` to CI), the real
-fix is on the data layer: a single long-lived connection, or an explicit
-`Database.close()` awaited during shutdown, rather than the connection-per-call
-model. That is the "reuse a single SQLite connection" item below.
+It is now enforced rather than merely rare: `pyproject.toml` turns
+`PytestUnhandledThreadExceptionWarning` and `PytestUnraisableExceptionWarning`
+into errors, an autouse fixture fails any test that leaves a connection thread
+alive, and `tests/test_db_lifecycle.py` replays cancel-mid-query, double-cancel
+and immediate `stop()` races several times per run.
 
 ## Blocked on the operator (not code)
 
@@ -136,10 +138,7 @@ already the most carefully validated part of the old UI. It is re-skinned
 by the new tokens and gained a live projected-disk readout beside the warm
 budget hint, so raising `max_active` shows its storage cost before saving.
 
-### Reuse a single SQLite connection instead of one per call
+### ~~Reuse a single SQLite connection instead of one per call~~ — done
 
-`Database` (orchestrator/db.py) opens and closes a new `aiosqlite`
-connection on every one of its ~35 methods. Simple and safe for SQLite's
-single-writer model, but not efficient on a hot path like
-`claim_next_job()`. Not a correctness issue today; worth revisiting if
-connection overhead ever shows up in profiling.
+Done in the connection-lifecycle pass above: `Database` keeps one serialized
+connection for its lifetime instead of opening one per method call.
